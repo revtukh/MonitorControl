@@ -45,10 +45,16 @@ class SliderHandler {
       super.init()
     }
 
+    /// Fork: the macOS 27 SDK shrank NSSlider and its knob, and the bar here was sized from the knob.
+    /// Keep the knob height of the 4.4.0 build (macOS 26 SDK) so the bar stays the same thick pill.
+    static let legacyKnobHeight: CGFloat = 28
+
     override func barRect(flipped: Bool) -> NSRect {
       let bar = super.barRect(flipped: flipped)
-      let knob = super.knobRect(flipped: flipped)
-      return NSRect(x: bar.origin.x, y: knob.origin.y, width: bar.width, height: knob.height).insetBy(dx: 0, dy: self.inset).offsetBy(dx: self.offsetX, dy: self.offsetY)
+      let height = Self.legacyKnobHeight
+      let y = ((self.controlView?.bounds.height ?? height) - height) / 2
+      // The new SDK's bar is also 2 pt longer on each side.
+      return NSRect(x: bar.origin.x, y: y, width: bar.width, height: height).insetBy(dx: 2, dy: self.inset).offsetBy(dx: self.offsetX, dy: self.offsetY)
     }
 
     override func startTracking(at startPoint: NSPoint, in controlView: NSView) -> Bool {
@@ -219,6 +225,7 @@ class SliderHandler {
     self.slider = slider
     if !DEBUG_MACOS10, #available(macOS 11.0, *) {
       slider.frame.size.width = 180
+      slider.frame.size.height = MCSliderCell.legacyKnobHeight // fork: see MCSliderCell.legacyKnobHeight
       slider.frame.origin = NSPoint(x: 15, y: 5)
       let view = NSView(frame: NSRect(x: 0, y: 0, width: slider.frame.width + 30 + (showPercent ? 38 : 0), height: slider.frame.height + 14))
       view.frame.origin = NSPoint(x: 12, y: 0)

@@ -21,6 +21,7 @@ class MenuHandler: NSMenu, NSMenuDelegate {
 
   func menuWillOpen(_: NSMenu) {
     self.updateMenuRelevantDisplay()
+    InputPowerRow.refreshAll() // fork
     app.keyboardShortcuts.disengage()
   }
 
@@ -101,7 +102,7 @@ class MenuHandler: NSMenu, NSMenuDelegate {
     }
   }
 
-  func addDisplayMenuBlock(addedSliderHandlers: [SliderHandler], blockName: String, monitorSubMenu: NSMenu, numOfDisplays: Int, asSubMenu: Bool) {
+  func addDisplayMenuBlock(addedSliderHandlers: [SliderHandler], extraViews: [NSView] = [], blockName: String, monitorSubMenu: NSMenu, numOfDisplays: Int, asSubMenu: Bool) {
     if numOfDisplays > 1, prefs.integer(forKey: PrefKey.multiSliders.rawValue) != MultiSliders.relevant.rawValue, !DEBUG_MACOS10, #available(macOS 11.0, *) {
       class BlockView: NSView {
         override func draw(_: NSRect) {
@@ -126,6 +127,10 @@ class MenuHandler: NSMenu, NSMenuDelegate {
       }
       var contentWidth: CGFloat = 0
       var contentHeight: CGFloat = 0
+      for extraView in extraViews { // fork
+        contentWidth = max(extraView.frame.width, contentWidth)
+        contentHeight += extraView.frame.height
+      }
       for addedSliderHandler in addedSliderHandlers {
         contentWidth = max(addedSliderHandler.view!.frame.width, contentWidth)
         contentHeight += addedSliderHandler.view!.frame.height
@@ -141,6 +146,11 @@ class MenuHandler: NSMenu, NSMenuDelegate {
       }
       let itemView = BlockView(frame: NSRect(x: 0, y: 0, width: contentWidth + margin * 2, height: contentHeight + margin * 2))
       var sliderPosition = CGFloat(margin * -1 + 1)
+      for extraView in extraViews { // fork: below the sliders
+        extraView.setFrameOrigin(NSPoint(x: margin, y: margin + sliderPosition + 13))
+        itemView.addSubview(extraView)
+        sliderPosition += extraView.frame.height
+      }
       for addedSliderHandler in addedSliderHandlers {
         addedSliderHandler.view!.setFrameOrigin(NSPoint(x: margin, y: margin + sliderPosition + 13))
         itemView.addSubview(addedSliderHandler.view!)
@@ -152,10 +162,15 @@ class MenuHandler: NSMenu, NSMenuDelegate {
       }
       let item = NSMenuItem()
       item.view = itemView
-      if addedSliderHandlers.count != 0 {
+      if addedSliderHandlers.count + extraViews.count != 0 { // fork: + extraViews
         monitorSubMenu.insertItem(item, at: 0)
       }
     } else {
+      for extraView in extraViews { // fork
+        let item = NSMenuItem()
+        item.view = extraView
+        monitorSubMenu.insertItem(item, at: 0)
+      }
       for addedSliderHandler in addedSliderHandlers {
         self.addSliderItem(monitorSubMenu: monitorSubMenu, sliderHandler: addedSliderHandler)
       }
@@ -194,8 +209,12 @@ class MenuHandler: NSMenu, NSMenuDelegate {
       let title = NSLocalizedString("Brightness", comment: "Shown in menu")
       addedSliderHandlers.append(self.setupMenuSliderHandler(command: .brightness, display: display, title: title))
     }
+    var extraViews: [NSView] = [] // fork: input / off switch
+    if let otherDisplay = display as? OtherDisplay, !otherDisplay.isSw(), let row = InputPowerRow.make(for: otherDisplay) {
+      extraViews.append(row)
+    }
     if prefs.integer(forKey: PrefKey.multiSliders.rawValue) != MultiSliders.combine.rawValue {
-      self.addDisplayMenuBlock(addedSliderHandlers: addedSliderHandlers, blockName: display.readPrefAsString(key: .friendlyName) != "" ? display.readPrefAsString(key: .friendlyName) : display.name, monitorSubMenu: monitorSubMenu, numOfDisplays: numOfDisplays, asSubMenu: asSubMenu)
+      self.addDisplayMenuBlock(addedSliderHandlers: addedSliderHandlers, extraViews: extraViews, blockName: display.readPrefAsString(key: .friendlyName) != "" ? display.readPrefAsString(key: .friendlyName) : display.name, monitorSubMenu: monitorSubMenu, numOfDisplays: numOfDisplays, asSubMenu: asSubMenu)
     }
     if addedSliderHandlers.count > 0, prefs.integer(forKey: PrefKey.menuIcon.rawValue) == MenuIcon.sliderOnly.rawValue {
       app.updateStatusItemVisibility(true)

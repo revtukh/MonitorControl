@@ -4,12 +4,17 @@
 //  display shows this Mac and, once it reaches 4 h, reminds to give the display a break. "Turn Off" in
 //  the reminder puts the display into standby and wakes it on the first keyboard or mouse input once
 //  the break is long enough for the refresh.
+//  The display also goes to standby when the Mac has had no keyboard or mouse input for a while
+//  (unless an app keeps the displays awake, e.g. a playing video) and wakes on the next input;
+//  the Mac's own screen stays on.
 //
 //  Settings (defaults write io.github.revtukh.MonitorControl <key> -int <minutes>):
 //  forkOLEDRefreshMinutes (240) use after which the display refreshes at its next standby,
-//  forkOLEDBreakMinutes (10) standby long enough for the refresh, forkOLEDRepeatMinutes (60).
+//  forkOLEDBreakMinutes (10) standby long enough for the refresh, forkOLEDRepeatMinutes (60),
+//  forkIdleOffMinutes (5, 0 = never) inactivity before the display goes to standby.
 
 import Cocoa
+import IOKit.pwr_mgt
 import os.log
 import UserNotifications
 
@@ -20,6 +25,7 @@ final class OLEDCare: NSObject, UNUserNotificationCenterDelegate {
     static let refreshMinutes = "forkOLEDRefreshMinutes"
     static let breakMinutes = "forkOLEDBreakMinutes"
     static let repeatMinutes = "forkOLEDRepeatMinutes"
+    static let idleOffMinutes = "forkIdleOffMinutes"
     static let isOLED = "forkOLED" // + prefsId: 1 = OLED (VCP 0xB6 = 6), 0 = not
     static let use = "forkOLEDUse" // + prefsId: seconds shown since the last Pixel Refresh
     static let lastLit = "forkOLEDLastLit" // + prefsId: last check that found the display showing this Mac
@@ -34,6 +40,9 @@ final class OLEDCare: NSObject, UNUserNotificationCenterDelegate {
   private var ticks = 0
   private var lastReminder: [String: Date] = [:]
   private var breakStart: [String: Date] = [:]
+  private var idleOff: Set<String> = [] // displays put into standby for inactivity
+  private var idleCheckInFlight: Set<String> = []
+  private var inputWatch: Timer?
   private var oledCheckInFlight: Set<String> = []
   private var notificationsSetUp = false
 
@@ -45,6 +54,28 @@ final class OLEDCare: NSObject, UNUserNotificationCenterDelegate {
   private var refreshAfter: TimeInterval { self.minutes(Key.refreshMinutes, default: 240) }
   private var breakLength: TimeInterval { self.minutes(Key.breakMinutes, default: 10) }
   private var repeatAfter: TimeInterval { self.minutes(Key.repeatMinutes, default: 60) }
+
+  /// Nil when switched off with 0.
+  private var idleOffAfter: TimeInterval? {
+    let stored = prefs.object(forKey: Key.idleOffMinutes) as? Int ?? 5
+    return stored > 0 ? TimeInterval(stored) * 60 : nil
+  }
+
+  private static var secondsSinceInput: TimeInterval {
+    guard let anyInput = CGEventType(rawValue: ~0) else {
+      return 0
+    }
+    return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
+  }
+
+  /// An app holds the displays awake (video playback, presentations, `caffeinate -d`).
+  private static var displaySleepPrevented: Bool {
+    var status: Unmanaged<CFDictionary>?
+    guard IOPMCopyAssertionsStatus(&status) == kIOReturnSuccess, let levels = status?.takeRetainedValue() as? [String: Int] else {
+      return false
+    }
+    return (levels[kIOPMAssertionTypePreventUserIdleDisplaySleep] ?? 0) > 0 || (levels[kIOPMAssertionTypeNoDisplaySleep] ?? 0) > 0
+  }
 
   func start() {
     guard self.timer == nil else {
@@ -70,11 +101,11 @@ final class OLEDCare: NSObject, UNUserNotificationCenterDelegate {
       if self.ticks % 30 == 0, CGDisplayIsAsleep(display.identifier) == 0 {
         display.readInputAndPower { _, _ in }
       }
-      if let start = self.breakStart[id] {
-        self.continueBreak(display, startedAt: start, now: now)
-      }
       guard self.showsThisMac(display) else {
         continue
+      }
+      if let after = self.idleOffAfter, self.breakStart[id] == nil, Self.secondsSinceInput >= after, !Self.displaySleepPrevented {
+        self.turnOffWhenIdle(display, after: after)
       }
       var use = prefs.double(forKey: Key.use + id)
       if let lastLit = prefs.object(forKey: Key.lastLit + id) as? Date {
@@ -153,30 +184,84 @@ final class OLEDCare: NSObject, UNUserNotificationCenterDelegate {
     }
   }
 
-  // MARK: - Break
-
-  /// The display stays off for the whole break, then wakes on the first keyboard or mouse input.
-  private func continueBreak(_ display: OtherDisplay, startedAt start: Date, now: Date) {
-    guard display.isInStandby else {
-      self.breakStart[display.prefsId] = nil // woken from the menu
-      return
-    }
-    guard now.timeIntervalSince(start) >= self.breakLength, let anyInput = CGEventType(rawValue: ~0),
-          CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput) < Self.tick * 1.5 else {
-      return
-    }
-    os_log("OLED care: break over for %{public}@, waking it", type: .info, display.name)
-    self.breakStart[display.prefsId] = nil
-    display.setStandby(false)
-  }
+  // MARK: - Break and inactivity
 
   private func startBreak(displayId id: String) {
     guard let display = DisplayManager.shared.getOtherDisplays().first(where: { $0.prefsId == id }) else {
       return
     }
     os_log("OLED care: break for %{public}@", type: .info, display.name)
+    self.idleOff.remove(id)
     self.breakStart[id] = Date()
     display.turnOff()
+    self.watchInput()
+  }
+
+  /// Re-reads the input and power state first: the display may have been switched to another source
+  /// (a console on HDMI) from its own menu since the last read.
+  private func turnOffWhenIdle(_ display: OtherDisplay, after: TimeInterval) {
+    let id = display.prefsId
+    guard !self.idleCheckInFlight.contains(id) else {
+      return
+    }
+    self.idleCheckInFlight.insert(id)
+    display.readInputAndPower { input, standby in
+      self.idleCheckInFlight.remove(id)
+      guard standby == false, let input = input, input == display.homeInput, self.breakStart[id] == nil,
+            Self.secondsSinceInput >= after, !Self.displaySleepPrevented else {
+        return
+      }
+      os_log("OLED care: no input for %.0f min, %{public}@ to standby", type: .info, Self.secondsSinceInput / 60, display.name)
+      self.idleOff.insert(id)
+      display.setStandby(true)
+      self.watchInput()
+    }
+  }
+
+  /// Checks every second, while a display waits for input, whether it is time to wake it.
+  private func watchInput() {
+    guard self.inputWatch == nil else {
+      return
+    }
+    let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+      self?.wakeOnInput()
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    self.inputWatch = timer
+  }
+
+  /// Inactivity standby ends on any input; a break only once it is long enough for the refresh.
+  private func wakeOnInput() {
+    let now = Date()
+    let input = Self.secondsSinceInput < 2
+    for display in DisplayManager.shared.getOtherDisplays() {
+      let id = display.prefsId
+      guard self.idleOff.contains(id) || self.breakStart[id] != nil else {
+        continue
+      }
+      guard display.isInStandby else { // woken from the menu
+        self.idleOff.remove(id)
+        self.breakStart[id] = nil
+        continue
+      }
+      if let start = self.breakStart[id], now.timeIntervalSince(start) < self.breakLength {
+        continue
+      }
+      if input {
+        os_log("OLED care: input, waking %{public}@", type: .info, display.name)
+        self.idleOff.remove(id)
+        self.breakStart[id] = nil
+        display.setStandby(false)
+      }
+    }
+    // Displays that went away are dropped too.
+    let present = Set(DisplayManager.shared.getOtherDisplays().map(\.prefsId))
+    self.idleOff.formIntersection(present)
+    self.breakStart = self.breakStart.filter { present.contains($0.key) }
+    if self.idleOff.isEmpty, self.breakStart.isEmpty {
+      self.inputWatch?.invalidate()
+      self.inputWatch = nil
+    }
   }
 
   // MARK: - Notifications

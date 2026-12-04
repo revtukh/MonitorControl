@@ -66,6 +66,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     CGDisplayRegisterReconfigurationCallback({ _, _, _ in app.displayReconfigured() }, nil)
     self.configure(firstrun: true)
     DisplayManager.shared.createGammaActivityEnforcer()
+    OLEDCare.shared.start() // fork: OLED break reminder
     // Fork: updates come from git (scripts/install.sh), not from upstream Sparkle releases.
   }
 

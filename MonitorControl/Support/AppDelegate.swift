@@ -66,7 +66,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     CGDisplayRegisterReconfigurationCallback({ _, _, _ in app.displayReconfigured() }, nil)
     self.configure(firstrun: true)
     DisplayManager.shared.createGammaActivityEnforcer()
-    self.updaterController.startUpdater()
+    // Fork: updates come from git (scripts/install.sh), not from upstream Sparkle releases.
   }
 
   @objc func quitClicked(_: AnyObject) {

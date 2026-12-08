@@ -1,9 +1,17 @@
 //  Fork addition: one switch in the display's menu block with its inputs and "Off" (standby).
 //  The inputs and the standby value come from the display's own DDC capabilities string,
 //  read once on Apple Silicon and cached in prefs per display.
+//
+//  While the display shows another input or is off, it is hidden from macOS (as if unplugged),
+//  so windows move to the other screens; DDC keeps working. The same private call BetterDisplay
+//  uses for "Disconnect". `defaults write io.github.revtukh.MonitorControl forkHideWhenAway -bool false`
+//  turns that off.
 
 import Cocoa
 import os.log
+
+@_silgen_name("CGSConfigureDisplayEnabled")
+private func CGSConfigureDisplayEnabled(_ config: CGDisplayConfigRef?, _ display: CGDirectDisplayID, _ enabled: Bool) -> CGError
 
 extension OtherDisplay {
   private static let capabilitiesKey = "forkCapabilities"
@@ -162,6 +170,194 @@ extension OtherDisplay {
     }
   }
 
+  // MARK: Hidden from macOS while away
+
+  private static var hidden: [CGDirectDisplayID: OtherDisplay] = [:]
+  private static let hiddenKey = "forkHiddenDisplays"
+  private static let hideWhenAwayKey = "forkHideWhenAway"
+  private static var hiddenWatch: Timer?
+  private static var lastSwitch: [CGDirectDisplayID: Date] = [:]
+  /// After a switch the display is left alone for a while: the Dell needs seconds to settle on an input.
+  private static let settleTime: TimeInterval = 15
+
+  var isHidden: Bool {
+    Self.hidden[self.identifier] != nil
+  }
+
+  /// Displays hidden from macOS by this app; one that came back by itself (cable plugged again) is dropped.
+  static func hiddenDisplays() -> [OtherDisplay] {
+    let online = Set(DisplayManager.shared.displays.map(\.identifier))
+    for id in Self.hidden.keys where online.contains(id) {
+      Self.hidden[id] = nil
+      Self.saveHidden()
+    }
+    return Array(Self.hidden.values)
+  }
+
+  /// The menu's displays plus the hidden ones, in the order `sortDisplaysByFriendlyName` uses.
+  static func addingHiddenDisplays(to displays: [Display]) -> [Display] {
+    let all = displays + Self.hiddenDisplays().filter { hidden in !displays.contains { $0 === hidden } }
+    return all.sorted { lhs, rhs in
+      let lhsTitle = lhs.readPrefAsString(key: .friendlyName).isEmpty ? lhs.name : lhs.readPrefAsString(key: .friendlyName)
+      let rhsTitle = rhs.readPrefAsString(key: .friendlyName).isEmpty ? rhs.name : rhs.readPrefAsString(key: .friendlyName)
+      return lhsTitle.localizedStandardCompare(rhsTitle) == .orderedDescending
+    }
+  }
+
+  /// The switch in the menu: an input, or nil for standby. Any input but this Mac's, and standby,
+  /// hide the display from macOS; this Mac's input shows it again.
+  func switchTo(input: UInt8?) {
+    let token = Date()
+    Self.lastSwitch[self.identifier] = token
+    if let input = input, input == self.homeInput || self.homeInput == nil {
+      let wasHidden = self.isHidden
+      self.unhide()
+      if self.isInStandby {
+        self.wake(andSelect: input)
+      } else if wasHidden {
+        // The Dell picks up the signal again on its own input only when asked, a moment after the Mac sends it.
+        self.after(2, token: token) {
+          self.selectInput(input)
+        }
+      } else {
+        self.selectInput(input)
+      }
+      if wasHidden {
+        self.confirmInput(input, after: 7, token: token)
+      }
+    } else {
+      if let input = input {
+        if self.isInStandby {
+          self.wake(andSelect: input)
+        } else {
+          self.selectInput(input)
+        }
+      } else {
+        self.turnOff()
+      }
+      // Once the command has gone out: without a signal from the Mac the Dell looks for another input by itself.
+      self.after(1, token: token) {
+        self.hide()
+      }
+    }
+  }
+
+  /// Shows every display this app has hidden: on quit, and on launch after a crash.
+  static func unhideAll() {
+    var ids = Set(Self.hidden.keys)
+    ids.formUnion((prefs.array(forKey: Self.hiddenKey) as? [Int] ?? []).map { CGDirectDisplayID($0) })
+    Self.hidden.removeAll()
+    Self.saveHidden()
+    for id in ids {
+      os_log("Showing display %{public}@ to macOS again", type: .info, String(id))
+      _ = Self.setEnabled(id, true)
+    }
+  }
+
+  private func hide() {
+    guard prefs.object(forKey: Self.hideWhenAwayKey) as? Bool ?? true, !self.isHidden else {
+      return
+    }
+    // Never hide the last screen macOS has (lid closed).
+    var active = [CGDirectDisplayID](repeating: 0, count: 16)
+    var count: UInt32 = 0
+    guard CGGetActiveDisplayList(16, &active, &count) == .success,
+          active.prefix(Int(count)).contains(where: { $0 != self.identifier }) else {
+      return
+    }
+    Self.hidden[self.identifier] = self
+    Self.saveHidden()
+    guard Self.setEnabled(self.identifier, false) else {
+      Self.hidden[self.identifier] = nil
+      Self.saveHidden()
+      return
+    }
+    os_log("%{public}@ hidden from macOS while it is away", type: .info, self.name)
+    Self.watchHidden()
+  }
+
+  private func unhide() {
+    guard self.isHidden else {
+      return
+    }
+    Self.hidden[self.identifier] = nil
+    Self.saveHidden()
+    os_log("%{public}@ shown to macOS again", type: .info, self.name)
+    _ = Self.setEnabled(self.identifier, true)
+  }
+
+  private static func setEnabled(_ id: CGDirectDisplayID, _ enabled: Bool) -> Bool {
+    var config: CGDisplayConfigRef?
+    guard CGBeginDisplayConfiguration(&config) == .success else {
+      return false
+    }
+    guard CGSConfigureDisplayEnabled(config, id, enabled) == .success else {
+      CGCancelDisplayConfiguration(config)
+      return false
+    }
+    return CGCompleteDisplayConfiguration(config, .forSession) == .success
+  }
+
+  /// Saved so a launch after a crash can show the displays again.
+  private static func saveHidden() {
+    prefs.set(Self.hidden.keys.map { Int($0) }, forKey: Self.hiddenKey)
+  }
+
+  /// While a display is hidden: when it is back on this Mac's input and on (its own input button or power
+  /// button, or it went looking for a signal after the console was switched off), show it to macOS again.
+  private static func watchHidden() {
+    guard Self.hiddenWatch == nil else {
+      return
+    }
+    let timer = Timer(timeInterval: 5, repeats: true) { timer in
+      let displays = Self.hiddenDisplays()
+      guard !displays.isEmpty else {
+        timer.invalidate()
+        Self.hiddenWatch = nil
+        return
+      }
+      for display in displays where display.isSettled {
+        display.readInputAndPower { input, standby in
+          guard display.isHidden, display.isSettled, standby == false, let input = input, input == display.homeInput else {
+            return
+          }
+          os_log("%{public}@ is back on this Mac's input", type: .info, display.name)
+          display.unhide()
+        }
+      }
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    Self.hiddenWatch = timer
+  }
+
+  private var isSettled: Bool {
+    Date().timeIntervalSince(Self.lastSwitch[self.identifier] ?? .distantPast) > Self.settleTime
+  }
+
+  /// Runs the block later unless another switch came in meanwhile; a timer in common modes,
+  /// so it also fires while the menu stays open.
+  private func after(_ seconds: TimeInterval, token: Date, _ block: @escaping () -> Void) {
+    RunLoop.main.add(Timer(timeInterval: seconds, repeats: false) { _ in
+      guard Self.lastSwitch[self.identifier] == token else {
+        return
+      }
+      block()
+    }, forMode: .common)
+  }
+
+  /// Reads the input back and asks once more if the Dell did not take it.
+  private func confirmInput(_ input: UInt8, after seconds: TimeInterval, token: Date) {
+    self.after(seconds, token: token) {
+      self.readInputAndPower { active, standby in
+        guard Self.lastSwitch[self.identifier] == token, standby == false, let active = active, active != input else {
+          return
+        }
+        os_log("%{public}@ still on input %{public}@, asking again", type: .info, self.name, String(format: "%02X", active))
+        self.selectInput(input)
+      }
+    }
+  }
+
   /// Runs a block on the main thread even while the status menu is tracking:
   /// `DispatchQueue.main` waits until the menu closes, while the run loop's common modes keep running.
   static func onMainWhileMenuIsOpen(_ block: @escaping () -> Void) {
@@ -294,16 +490,7 @@ final class InputPowerRow: NSView {
   }
 
   private func stateChanged(_ tag: Int) {
-    guard let display = self.display else {
-      return
-    }
-    if tag == Self.offTag {
-      display.turnOff()
-    } else if display.isInStandby {
-      display.wake(andSelect: UInt8(tag))
-    } else {
-      display.selectInput(UInt8(tag))
-    }
+    self.display?.switchTo(input: tag == Self.offTag ? nil : UInt8(tag))
   }
 }
 
@@ -376,7 +563,9 @@ final class PillSwitch: NSView {
   override func mouseDown(with event: NSEvent) {
     let point = self.convert(event.locationInWindow, from: nil)
     let index = Int(point.x / (self.bounds.width / CGFloat(self.states.count)))
-    guard self.states.indices.contains(index), self.states[index].tag != self.selectedTag else {
+    // The selected segment can be clicked again: it repeats the command, e.g. hides a display that
+    // shows another input but was shown to macOS again (after a relaunch).
+    guard self.states.indices.contains(index) else {
       return
     }
     self.selectedTag = self.states[index].tag

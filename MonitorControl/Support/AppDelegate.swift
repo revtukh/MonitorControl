@@ -64,6 +64,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     self.setDefaultPrefs()
     self.setMenu()
     CGDisplayRegisterReconfigurationCallback({ _, _, _ in app.displayReconfigured() }, nil)
+    OtherDisplay.unhideAll() // fork: displays left hidden from macOS by a crash
     self.configure(firstrun: true)
     DisplayManager.shared.createGammaActivityEnforcer()
     OLEDCare.shared.start() // fork: OLED break reminder
@@ -108,6 +109,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
   func applicationWillTerminate(_: Notification) {
     os_log("Goodbye!", type: .info)
+    OtherDisplay.unhideAll() // fork: never leave a display hidden from macOS without the app
     DisplayManager.shared.resetSwBrightnessForAllDisplays(noPrefSave: true)
     self.updateStatusItemVisibility(true)
   }

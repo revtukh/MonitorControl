@@ -89,3 +89,18 @@ Both tests were run twice and confirmed on the screen. The test tool can write o
   Mac's input (high byte of the `60` reply, 0x1B here) and sends standby 4 s later.
 - An input change sent right after `D6 = 01` is ignored; the menu waits 3 s after the wake-up.
 - A plain HDMI → USB-C round trip without standby leaves the power state alone.
+
+## Hidden from macOS while away (2026-12-08)
+
+HDMI and Off in the menu also hide the display from macOS with the private
+`CGSConfigureDisplayEnabled(config, id, false)` (the call BetterDisplay uses for "Disconnect"), so windows move to
+the MacBook; USB-C shows it again and macOS puts the windows back where they were. Found while testing:
+
+- DDC keeps working while the display is hidden: the `DCPAVServiceProxy` stays, reads and writes go through.
+- When the Mac stops sending video on USB-C, the Dell switches to HDMI by itself and stays there after the
+  display is shown again, so USB-C is selected explicitly ~2 s after showing it.
+- `D6 = 04` sent before hiding holds (read 4 after 26 s); Off from HDMI while hidden (USB-C first, standby 4 s
+  later) holds too.
+- `.forAppOnly` does not undo the hiding when the process exits, so the app shows hidden displays again on quit
+  and on launch (IDs in `forkHiddenDisplays`, for a crash).
+- The display keeps its ID (3) and its place in the arrangement after being shown again.

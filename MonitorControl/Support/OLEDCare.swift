@@ -99,7 +99,9 @@ final class OLEDCare: NSObject, UNUserNotificationCenterDelegate {
       let id = display.prefsId
       // Every 5 min: notice a power button press or an input change made in the monitor's own menu.
       if self.ticks % 30 == 0, CGDisplayIsAsleep(display.identifier) == 0 {
-        display.readInputAndPower { _, _ in }
+        display.readInputAndPower { input, standby in
+          display.hideIfAway(input: input, standby: standby) // switched with the monitor's own buttons
+        }
       }
       guard self.showsThisMac(display) else {
         continue

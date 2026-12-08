@@ -273,7 +273,7 @@ class SliderHandler {
   func addDisplay(_ display: Display) {
     self.displays.append(display)
     if let otherDisplay = display as? OtherDisplay {
-      let value = otherDisplay.setupSliderCurrentValue(command: self.command)
+      let value = otherDisplay.isHidden ? otherDisplay.hiddenSliderValue(self.command) : otherDisplay.setupSliderCurrentValue(command: self.command) // fork: the monitor's own value while hidden
       self.setValue(value, displayID: otherDisplay.identifier)
     } else if let appleDisplay = display as? AppleDisplay {
       if self.command == .brightness {
@@ -292,6 +292,10 @@ class SliderHandler {
   }
 
   func valueChangedOtherDisplay(otherDisplay: OtherDisplay, value: Float) {
+    if otherDisplay.isHidden { // fork: hidden from macOS, DDC only, saved values untouched
+      otherDisplay.setWhileHidden(self.command, value)
+      return
+    }
     // For the speaker volume slider, also set/unset the mute command when the value is changed from/to 0
     if self.command == .audioSpeakerVolume, (otherDisplay.readPrefAsInt(for: .audioMuteScreenBlank) == 1 && value > 0) || (otherDisplay.readPrefAsInt(for: .audioMuteScreenBlank) != 1 && value == 0) {
       otherDisplay.toggleMute(fromVolumeSlider: true)

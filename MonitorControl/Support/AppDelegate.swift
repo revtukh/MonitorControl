@@ -68,6 +68,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     self.configure(firstrun: true)
     DisplayManager.shared.createGammaActivityEnforcer()
     OLEDCare.shared.start() // fork: OLED break reminder
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4) { OtherDisplay.hideDisplaysAway() } // fork: after a relaunch
     // Fork: updates come from git (scripts/install.sh), not from upstream Sparkle releases.
   }
 

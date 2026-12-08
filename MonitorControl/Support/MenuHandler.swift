@@ -194,7 +194,7 @@ class MenuHandler: NSMenu, NSMenuDelegate {
     os_log("Addig menu items for display %{public}@", type: .info, "\(display.identifier)")
     let monitorSubMenu: NSMenu = asSubMenu ? NSMenu() : self
     var addedSliderHandlers: [SliderHandler] = []
-    let hidden = (display as? OtherDisplay)?.isHidden ?? false // fork: a display hidden from macOS shows only its switch
+    let hidden = (display as? OtherDisplay)?.isHiddenAndOff ?? false // fork: hidden from macOS and off: only its switch
     display.sliderHandler[.audioSpeakerVolume] = nil
     if !hidden, let otherDisplay = display as? OtherDisplay, !otherDisplay.isSw(), !display.readPrefAsBool(key: .unavailableDDC, for: .audioSpeakerVolume), !prefs.bool(forKey: PrefKey.hideVolume.rawValue) {
       let title = NSLocalizedString("Volume", comment: "Shown in menu")
@@ -206,7 +206,7 @@ class MenuHandler: NSMenu, NSMenuDelegate {
       addedSliderHandlers.append(self.setupMenuSliderHandler(command: .contrast, display: display, title: title))
     }
     display.sliderHandler[.brightness] = nil
-    if !hidden, !display.readPrefAsBool(key: .unavailableDDC, for: .brightness), !prefs.bool(forKey: PrefKey.hideBrightness.rawValue) {
+    if !hidden, !((display as? OtherDisplay).map { $0.isHidden && !$0.hiddenBrightnessShown } ?? false), !display.readPrefAsBool(key: .unavailableDDC, for: .brightness), !prefs.bool(forKey: PrefKey.hideBrightness.rawValue) { // fork: no slider for a brightness the monitor locks
       let title = NSLocalizedString("Brightness", comment: "Shown in menu")
       addedSliderHandlers.append(self.setupMenuSliderHandler(command: .brightness, display: display, title: title))
     }

@@ -104,3 +104,17 @@ the MacBook; USB-C shows it again and macOS puts the windows back where they wer
 - `.forAppOnly` does not undo the hiding when the process exits, so the app shows hidden displays again on quit
   and on launch (IDs in `forkHiddenDisplays`, for a crash).
 - The display keeps its ID (3) and its place in the arrangement after being shown again.
+
+### On HDMI with the PS5 (2026-12-08)
+
+- With the PS5 on HDMI (`AE` = 5990, 59.90 Hz) the Dell was in another preset (`E2` = 0x27, USB-C: 00):
+  `10` reads 0 and ignores writes (sent twice, read back 0), the brightness lock of an HDR preset; the real
+  value is not available over DDC. So a hidden display gets a brightness slider only when the monitor reports a
+  brightness above 0 on menu open, and every write is read back a second later (the slider goes back to what
+  the monitor kept).
+- `62` (volume) takes writes on HDMI (1 → 2 → 1 read back).
+- The sliders of a hidden display use the monitor's live values and write DDC only; the values saved for
+  the Mac's input (combined brightness scale with software dimming) are left alone.
+- A display shown to macOS while it shows another input (after a relaunch, or switched with its own buttons)
+  is hidden by the app: 4 s after launch, on menu open and in the 5-minute input check. Otherwise its normal
+  sliders show and change the values saved for the Mac's input while the monitor shows the console.

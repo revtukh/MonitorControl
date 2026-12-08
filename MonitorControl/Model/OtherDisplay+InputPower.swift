@@ -194,8 +194,114 @@ extension OtherDisplay {
     return Array(Self.hidden.values)
   }
 
+  /// Hidden and in standby: its menu block has only the switch. Hidden on another input keeps the DDC sliders.
+  var isHiddenAndOff: Bool {
+    self.isHidden && self.isInStandby
+  }
+
+  /// What the menu block of a hidden display holds: nothing but the switch in standby, and the brightness
+  /// slider only while the monitor gives a real brightness.
+  private struct HiddenMenuState: Equatable {
+    let standby: Bool
+    let brightness: Bool
+  }
+
+  private static var menuHiddenState: [CGDirectDisplayID: HiddenMenuState] = [:]
+  private static var hiddenBrightnessRead: [CGDirectDisplayID: Float] = [:]
+
+  private static func hiddenState() -> [CGDirectDisplayID: HiddenMenuState] {
+    Dictionary(uniqueKeysWithValues: Self.hiddenDisplays().map {
+      ($0.identifier, HiddenMenuState(standby: $0.isInStandby, brightness: $0.hiddenBrightnessShown))
+    })
+  }
+
+  /// In an HDR preset (a console sending HDR) the Dell reports brightness 0 and ignores writes, and there is
+  /// no other way to get the real value; so a hidden display gets a brightness slider only when the monitor
+  /// reported a brightness above 0 when the menu was opened.
+  var hiddenBrightnessShown: Bool {
+    (Self.hiddenBrightnessRead[self.identifier] ?? 0) > 0
+  }
+
+  /// Rebuilds the menu (also while it is open) when a display that stayed hidden went between another input
+  /// and standby, so its sliders come and go. Hiding and showing reconfigure the displays, which rebuilds it anyway.
+  static func rebuildMenuIfNeeded() {
+    Self.onMainWhileMenuIsOpen {
+      let changed = Self.hiddenState().contains { id, state in
+        Self.menuHiddenState[id].map { $0 != state } ?? false
+      }
+      if changed {
+        menu.updateMenus(dontClose: true)
+      }
+    }
+  }
+
+  // Sliders while hidden: no picture comes from the Mac, so the software-dimming half of the combined brightness
+  // scale cannot work, and the Dell keeps brightness and volume per input. So the sliders of a hidden display
+  // show the monitor's own values (read when the menu opens, 0–100 % of the DDC range with its cap) and
+  // write them over DDC only; the values saved for this Mac's input stay as they are.
+
+  private static var hiddenValues: [CGDirectDisplayID: [Command: Float]] = [:]
+
+  func hiddenSliderValue(_ command: Command) -> Float {
+    Self.hiddenValues[self.identifier]?[command] ?? 0
+  }
+
+  private static var hiddenWriteToken: [CGDirectDisplayID: [Command: Date]] = [:]
+
+  func setWhileHidden(_ command: Command, _ value: Float) {
+    Self.hiddenValues[self.identifier, default: [:]][command] = value
+    // The coalescing write of the sliders: a drag sends only the latest value.
+    self.writeDDCValues(command: command, value: self.convValueToDDC(for: command, from: value))
+    // A second after the last change, read it back: the Dell locks brightness in its HDR presets
+    // (a console sending HDR) and ignores the write; the slider then goes back to the real value.
+    let token = Date()
+    Self.hiddenWriteToken[self.identifier, default: [:]][command] = token
+    RunLoop.main.add(Timer(timeInterval: 1, repeats: false) { _ in
+      guard Self.hiddenWriteToken[self.identifier]?[command] == token else {
+        return
+      }
+      self.readHiddenSliderValues(only: command)
+    }, forMode: .common)
+  }
+
+  /// Reads the values behind the sliders of a hidden display and moves the sliders.
+  fileprivate func readHiddenSliderValues(only: Command? = nil) {
+    // On menu open brightness is read even without a slider: it decides whether there should be one.
+    let commands = (only.map { [$0] } ?? [Command.audioSpeakerVolume, .contrast, .brightness]).filter {
+      self.sliderHandler[$0] != nil || (only == nil && $0 == .brightness && !prefs.bool(forKey: PrefKey.hideBrightness.rawValue))
+    }
+    guard self.isHidden, !commands.isEmpty else {
+      return
+    }
+    DispatchQueue.global(qos: .userInitiated).async {
+      var values: [Command: Float] = [:]
+      for command in commands {
+        if let current = self.readDDCValues(for: command, tries: 2, minReplyDelay: nil)?.current {
+          values[command] = self.convDDCToValue(for: command, from: current)
+          self.writeDDCQueue.async(flags: .barrier) {
+            self.writeDDCLastSavedValue[command] = current
+          }
+        }
+      }
+      Self.onMainWhileMenuIsOpen {
+        for (command, value) in values {
+          if let only = only, Self.hiddenWriteToken[self.identifier]?[only] != nil, Self.hiddenValues[self.identifier]?[only] != value {
+            os_log("%{public}@ did not take %{public}@ on this input", type: .info, self.name, String(reflecting: command))
+          }
+          Self.hiddenValues[self.identifier, default: [:]][command] = value
+          self.sliderHandler[command]?.setValue(value, displayID: self.identifier)
+        }
+        if only == nil {
+          Self.hiddenBrightnessRead[self.identifier] = values[.brightness] ?? 0
+          Self.rebuildMenuIfNeeded()
+        }
+      }
+    }
+  }
+
   /// The menu's displays plus the hidden ones, in the order `sortDisplaysByFriendlyName` uses.
   static func addingHiddenDisplays(to displays: [Display]) -> [Display] {
+    Self.menuHiddenState = Self.hiddenState()
     let all = displays + Self.hiddenDisplays().filter { hidden in !displays.contains { $0 === hidden } }
     return all.sorted { lhs, rhs in
       let lhsTitle = lhs.readPrefAsString(key: .friendlyName).isEmpty ? lhs.name : lhs.readPrefAsString(key: .friendlyName)
@@ -209,6 +315,7 @@ extension OtherDisplay {
   func switchTo(input: UInt8?) {
     let token = Date()
     Self.lastSwitch[self.identifier] = token
+    Self.switchTarget[self.identifier] = input
     if let input = input, input == self.homeInput || self.homeInput == nil {
       let wasHidden = self.isHidden
       self.unhide()
@@ -240,6 +347,29 @@ extension OtherDisplay {
         self.hide()
       }
     }
+    Self.rebuildMenuIfNeeded()
+  }
+
+  /// A display shown to macOS while it shows another input (after a relaunch, or switched with its own
+  /// buttons) is hidden as the switch would do: otherwise windows sit on it and its sliders show and change
+  /// the values saved for this Mac's input. Standby is left alone (inactivity and the OLED break use it).
+  func hideIfAway(input: UInt8?, standby: Bool?) {
+    guard !self.isHidden, self.isSettled, standby == false, let input = input, let home = self.homeInput, input != home,
+          self.inputSources().contains(where: { $0.code == input }) else {
+      return
+    }
+    os_log("%{public}@ shows input %{public}@, hiding it from macOS", type: .info, self.name, String(format: "%02X", input))
+    Self.lastSwitch[self.identifier] = Date()
+    self.hide()
+  }
+
+  /// At launch: hides displays that show another input (shown again on quit or after a crash).
+  static func hideDisplaysAway() {
+    for display in DisplayManager.shared.getOtherDisplays() where !display.isSw() && display.supportsStandby {
+      display.readInputAndPower { input, standby in
+        display.hideIfAway(input: input, standby: standby)
+      }
+    }
   }
 
   /// Shows every display this app has hidden: on quit, and on launch after a crash.
@@ -267,6 +397,10 @@ extension OtherDisplay {
     }
     Self.hidden[self.identifier] = self
     Self.saveHidden()
+    // The last written values belong to this Mac's input; the other input has its own.
+    self.writeDDCQueue.async(flags: .barrier) {
+      self.writeDDCLastSavedValue.removeAll()
+    }
     guard Self.setEnabled(self.identifier, false) else {
       Self.hidden[self.identifier] = nil
       Self.saveHidden()
@@ -328,6 +462,14 @@ extension OtherDisplay {
     }
     RunLoop.main.add(timer, forMode: .common)
     Self.hiddenWatch = timer
+  }
+
+  private static var switchTarget: [CGDirectDisplayID: UInt8?] = [:]
+
+  /// What the switch was last set to (nil: standby) while the display is still getting there:
+  /// a menu rebuilt meanwhile shows that instead of the state read before.
+  var pendingSwitch: UInt8?? {
+    self.isSettled ? nil : Self.switchTarget[self.identifier]
   }
 
   private var isSettled: Bool {
@@ -473,8 +615,11 @@ final class InputPowerRow: NSView {
   }
 
   private func refresh() {
-    self.display?.readInputAndPower { [weak self] _, _ in
+    self.display?.readInputAndPower { [weak self] input, standby in
+      self?.display?.hideIfAway(input: input, standby: standby)
       self?.showState()
+      OtherDisplay.rebuildMenuIfNeeded()
+      self?.display?.readHiddenSliderValues()
     }
   }
 
@@ -482,7 +627,9 @@ final class InputPowerRow: NSView {
     guard let display = self.display else {
       return
     }
-    if display.isInStandby {
+    if let pending = display.pendingSwitch {
+      self.picker?.selectedTag = pending.map { Int($0) } ?? Self.offTag
+    } else if display.isInStandby {
       self.picker?.selectedTag = Self.offTag
     } else if let input = display.lastActiveInput {
       self.picker?.selectedTag = Int(input)

@@ -71,7 +71,18 @@ class Display: Equatable {
     self.serialNumber = serialNumber
     self.isVirtual = DEBUG_VIRTUAL ? true : isVirtual
     self.isDummy = isDummy
-    self.prefsId = "(\(name.filter { !$0.isWhitespace })\(vendorNumber ?? 0)\(modelNumber ?? 0)@\(self.isVirtual ? (self.serialNumber ?? 9999) : identifier))"
+    // Fork: keyed by the EDID serial number when there is a unique one, so a display keeps its settings
+    // (DDC cap, OLED counters) when macOS gives it another ID, e.g. after a restart. Settings saved under
+    // the ID are carried over once.
+    let base = "\(name.filter { !$0.isWhitespace })\(vendorNumber ?? 0)\(modelNumber ?? 0)"
+    let legacyId = "(\(base)@\(self.isVirtual ? (self.serialNumber ?? 9999) : identifier))"
+    if !self.isVirtual, let serial = serialNumber, serial != 0,
+       Display.serialIsUnique(serial, vendor: vendorNumber, model: modelNumber, except: identifier) {
+      self.prefsId = "(\(base)#\(serial))"
+      Display.carryOverPrefs(from: legacyId, to: self.prefsId)
+    } else {
+      self.prefsId = legacyId
+    }
     os_log("Display init with prefsIdentifier %{public}@", type: .info, self.prefsId)
     self.swUpdateDefaultGammaTable()
     self.smoothBrightnessTransient = self.getBrightness()
@@ -343,5 +354,69 @@ class Display: Equatable {
     } else {
       return false
     }
+  }
+}
+
+// MARK: - Fork: settings keyed by the serial number
+
+extension Display {
+  /// True when no other online display has the same vendor, model and serial number,
+  /// so two identical monitors with a blank or shared serial keep apart settings.
+  static func serialIsUnique(_ serial: UInt32, vendor: UInt32?, model: UInt32?, except id: CGDirectDisplayID) -> Bool {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    var count: UInt32 = 0
+    guard CGGetOnlineDisplayList(16, &ids, &count) == .success else {
+      return false
+    }
+    return !ids.prefix(Int(count)).contains { other in
+      other != id && CGDisplaySerialNumber(other) == serial &&
+        CGDisplayVendorNumber(other) == (vendor ?? 0) && CGDisplayModelNumber(other) == (model ?? 0)
+    }
+  }
+
+  /// Once per display: copies what was saved under its display IDs, "(<name><vendor><model>@<id>)",
+  /// to the serial-number key. The ID it has now wins; values only found under older IDs fill the gaps.
+  /// The OLED use counter is the sum of all of them, its last-lit time the latest. Old keys stay as they are.
+  static func carryOverPrefs(from legacyId: String, to newId: String) {
+    let doneKey = "forkPrefsBySerial" + newId
+    guard !prefs.bool(forKey: doneKey), let at = legacyId.lastIndex(of: "@"),
+          let domain = Bundle.main.bundleIdentifier.flatMap({ prefs.persistentDomain(forName: $0) }) else {
+      return
+    }
+    let stem = String(legacyId[...at]) // "(<name><vendor><model>@"
+    var found: [(prefix: String, id: Int, value: Any)] = []
+    for (key, value) in domain {
+      guard let range = key.range(of: stem, options: .backwards), key.hasSuffix(")") else {
+        continue
+      }
+      let digits = key[range.upperBound ..< key.index(before: key.endIndex)]
+      guard let id = Int(digits) else {
+        continue
+      }
+      found.append((String(key[..<range.lowerBound]), id, value))
+    }
+    let current = Int(legacyId[legacyId.index(after: at) ..< legacyId.index(before: legacyId.endIndex)]) ?? -1
+    // The current ID first, then newer IDs before older ones.
+    found.sort { ($0.id == current ? Int.max : $0.id) > ($1.id == current ? Int.max : $1.id) }
+    var merged: [String: Any] = [:]
+    for (prefix, _, value) in found {
+      switch prefix {
+      case "forkOLEDUse":
+        merged[prefix] = ((merged[prefix] as? Double) ?? 0) + ((value as? Double) ?? 0)
+      case "forkOLEDLastLit":
+        if let date = value as? Date, (merged[prefix] as? Date).map({ date > $0 }) ?? true {
+          merged[prefix] = date
+        }
+      default:
+        if merged[prefix] == nil {
+          merged[prefix] = value
+        }
+      }
+    }
+    for (prefix, value) in merged where prefs.object(forKey: prefix + newId) == nil {
+      prefs.set(value, forKey: prefix + newId)
+    }
+    prefs.set(true, forKey: doneKey)
+    os_log("Settings of %{public}@ now keyed by serial number: %{public}d carried over", type: .info, newId, merged.count)
   }
 }

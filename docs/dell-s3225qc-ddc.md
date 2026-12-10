@@ -118,3 +118,14 @@ the MacBook; USB-C shows it again and macOS puts the windows back where they wer
 - A display shown to macOS while it shows another input (after a relaunch, or switched with its own buttons)
   is hidden by the app: 4 s after launch, on menu open and in the 5-minute input check. Otherwise its normal
   sliders show and change the values saved for the Mac's input while the monitor shows the console.
+
+## Settings keyed by the serial number (2026-12-10)
+
+After a Mac restart the Dell came back as display ID 2 instead of 3. Upstream MonitorControl keys every
+setting by `(<name><vendor><model>@<display ID>)`, so the fork lost the brightness cap (73), the OLED use
+counter and the rest. Now a display with a unique EDID serial number is keyed by
+`(<name><vendor><model>#<serial>)` (the Dell: `#809059667`). On first launch `Display.carryOverPrefs`
+copies the values saved under every old ID: the current ID wins, older ones fill the gaps, the OLED use
+counter is summed, the last-lit time is the latest. Old keys are left in place; the
+`forkPrefsBySerial…` flag stops a second carry-over. Two identical monitors with the same serial keep the
+old ID-based key.

@@ -129,3 +129,16 @@ copies the values saved under every old ID: the current ID wins, older ones fill
 counter is summed, the last-lit time is the latest. Old keys are left in place; the
 `forkPrefsBySerial…` flag stops a second carry-over. Two identical monitors with the same serial keep the
 old ID-based key.
+
+## Hidden for good after choosing USB-C with the PS5 on (2026-12-11)
+
+USB-C chosen in the menu while the Dell was hidden on HDMI and the PS5 was on: the Dell came back,
+macOS set up the link (two reconfigurations about 10 and 17 s later), the Dell lost the Mac's signal for a
+moment, went looking and stayed on the PS5's HDMI. 19 s after the click the rebuilt menu read input 11
+and hid the Dell again. In the same pass `hiddenDisplays()` checked DisplayManager's list, which still held
+the Dell until the next reconfiguration, and dropped it from the hidden list: the app forgot it, quitting
+did not show it again, and macOS had no Dell until `CGSConfigureDisplayEnabled(…, true)` by hand.
+
+Fixes: `hiddenDisplays()` asks `CGGetOnlineDisplayList` and keeps a display that was hidden in the last
+seconds; after this Mac's input is chosen for a hidden display the app reads the input every 5 s for 50 s,
+asks for USB-C again whenever the Dell is elsewhere, and does not hide it meanwhile.

@@ -179,6 +179,9 @@ extension OtherDisplay {
   private static var lastSwitch: [CGDirectDisplayID: Date] = [:]
   /// After a switch the display is left alone for a while: the Dell needs seconds to settle on an input.
   private static let settleTime: TimeInterval = 15
+  /// After this Mac's input is chosen for a hidden display: how long the app keeps asking for it
+  /// and leaves the display shown whatever input it reads.
+  private static let homeSettleTime: TimeInterval = 50
 
   var isHidden: Bool {
     Self.hidden[self.identifier] != nil
@@ -186,8 +189,12 @@ extension OtherDisplay {
 
   /// Displays hidden from macOS by this app; one that came back by itself (cable plugged again) is dropped.
   static func hiddenDisplays() -> [OtherDisplay] {
-    let online = Set(DisplayManager.shared.displays.map(\.identifier))
-    for id in Self.hidden.keys where online.contains(id) {
+    // Asks macOS, not DisplayManager: its list still holds a display hidden a moment ago until the
+    // reconfiguration has run, and a display dropped here is never shown again (not even on quit).
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    var count: UInt32 = 0
+    let online = CGGetOnlineDisplayList(16, &ids, &count) == .success ? Set(ids.prefix(Int(count))) : []
+    for (id, display) in Self.hidden where online.contains(id) && display.isSettled {
       Self.hidden[id] = nil
       Self.saveHidden()
     }
@@ -330,7 +337,7 @@ extension OtherDisplay {
         self.selectInput(input)
       }
       if wasHidden {
-        self.confirmInput(input, after: 7, token: token)
+        self.keepInput(input, after: 7, token: token)
       }
     } else {
       if let input = input {
@@ -360,6 +367,7 @@ extension OtherDisplay {
     }
     os_log("%{public}@ shows input %{public}@, hiding it from macOS", type: .info, self.name, String(format: "%02X", input))
     Self.lastSwitch[self.identifier] = Date()
+    Self.switchTarget[self.identifier] = input
     self.hide()
   }
 
@@ -473,7 +481,9 @@ extension OtherDisplay {
   }
 
   private var isSettled: Bool {
-    Date().timeIntervalSince(Self.lastSwitch[self.identifier] ?? .distantPast) > Self.settleTime
+    let target = Self.switchTarget[self.identifier] ?? nil
+    let wait = target != nil && target == self.homeInput ? Self.homeSettleTime : Self.settleTime
+    return Date().timeIntervalSince(Self.lastSwitch[self.identifier] ?? .distantPast) > wait
   }
 
   /// Runs the block later unless another switch came in meanwhile; a timer in common modes,
@@ -487,15 +497,23 @@ extension OtherDisplay {
     }, forMode: .common)
   }
 
-  /// Reads the input back and asks once more if the Dell did not take it.
-  private func confirmInput(_ input: UInt8, after seconds: TimeInterval, token: Date) {
+  /// After a hidden display is shown on this Mac's input: reads the input every 5 s until `homeSettleTime`
+  /// and asks again whenever it is elsewhere. While macOS sets the link up the Dell loses the Mac's signal
+  /// for a moment, looks for another one and stays on the console's HDMI if that is on (2026-12-11).
+  private func keepInput(_ input: UInt8, after seconds: TimeInterval, token: Date) {
     self.after(seconds, token: token) {
       self.readInputAndPower { active, standby in
-        guard Self.lastSwitch[self.identifier] == token, standby == false, let active = active, active != input else {
+        guard Self.lastSwitch[self.identifier] == token else {
           return
         }
-        os_log("%{public}@ still on input %{public}@, asking again", type: .info, self.name, String(format: "%02X", active))
-        self.selectInput(input)
+        if standby == false, let active = active, active != input {
+          os_log("%{public}@ on input %{public}@, asking for %{public}@ again", type: .info, self.name,
+                 String(format: "%02X", active), String(format: "%02X", input))
+          self.selectInput(input)
+        }
+        if Date().timeIntervalSince(token) + 5 < Self.homeSettleTime {
+          self.keepInput(input, after: 5, token: token)
+        }
       }
     }
   }
